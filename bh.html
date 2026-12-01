@@ -24,7 +24,7 @@
         .add-main { background: var(--blue) !important; width: auto !important; padding: 10px 25px !important; }
         .price-box { text-align: center; font-size: 28px; margin: 15px 0; color: #ffca28; font-family: monospace; font-weight: bold; min-height: 35px; }
         .log-box { background: #000; padding: 12px; height: 180px; overflow-y: auto; border-radius: 8px; font-size: 11px; border: 1px solid #222; color: #aaa; font-family: 'Consolas', 'Courier New', monospace; }
-        
+
         /* 日志颜色优化 */
         .buy-msg { color: #00e676; font-weight: bold; }
         .sell-msg { color: #ff5252; font-weight: bold; }
@@ -53,9 +53,10 @@
 <script>
     let audioCtx = null;
     let volume = 0.5;
-    let monitorCount = 0; 
+    let monitorCount = 0;
     const buffers = {};
     const monitors = {};
+    let hlSpotMetaCache = null;
 
     function initAudio() {
         if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
@@ -96,13 +97,74 @@
         s.start(0);
     }
 
+    function normalizeBinanceUsdtSymbol(rawSym) {
+        let s = rawSym.trim().toUpperCase().replace(/[\/\-_]/g, '');
+        if (!s.endsWith('USDT')) {
+            s = `${s}USDT`;
+        }
+        return s;
+    }
+
+    async function resolveHlSpotCoin(rawSym) {
+        const trimmed = rawSym.trim();
+        if (/^@\d+$/.test(trimmed)) {
+            return { coin: trimmed, label: trimmed };
+        }
+
+        if (!hlSpotMetaCache) {
+            const res = await fetch('https://api.hyperliquid.xyz/info', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ type: 'spotMeta' })
+            });
+            if (!res.ok) throw new Error(`spotMeta HTTP ${res.status}`);
+            hlSpotMetaCache = await res.json();
+        }
+
+        const tokens = hlSpotMetaCache.tokens || [];
+        const universe = hlSpotMetaCache.universe || [];
+        const tokenIndexByName = {};
+        tokens.forEach(t => {
+            if (t && t.name) tokenIndexByName[t.name.toUpperCase()] = t.index;
+        });
+
+        const usdcIdx = tokenIndexByName['USDC'] ?? 0;
+        let basePart = trimmed.toUpperCase();
+        if (basePart.includes('/')) {
+            const [b, q] = basePart.split('/');
+            basePart = b.trim();
+            if (q && q.trim() !== 'USDC') {
+                throw new Error(`仅支持 USDC 现货交易对，收到: ${trimmed}`);
+            }
+        } else if (basePart.endsWith('USDC') && basePart.length > 4) {
+            basePart = basePart.slice(0, -4);
+        }
+
+        const baseIdx = tokenIndexByName[basePart];
+        if (baseIdx === undefined) {
+            throw new Error(`未在 Hyperliquid 现货中找到代币: ${basePart}`);
+        }
+
+        const pair = universe.find(u => Array.isArray(u.tokens) && u.tokens[0] === baseIdx && u.tokens[1] === usdcIdx);
+        if (!pair) {
+            throw new Error(`未找到 ${basePart}/USDC 现货交易对`);
+        }
+
+        const coin = pair.name && pair.name.startsWith('@') ? pair.name : `@${pair.index}`;
+        return { coin, label: pair.name || `${basePart}/USDC (${coin})` };
+    }
+
     function createUI(mId, conf = {}) {
         const grid = document.getElementById('monitorGrid');
         const div = document.createElement('div');
         div.className = 'monitor-card';
         div.id = `m-card-${mId}`;
         const type = conf.type || 'binance';
-        const sym = conf.sym || (type === 'binance' ? 'BTCUSDT' : 'BTC');
+        const defaultSym =
+            type === 'binance' ? 'BTCUSDT' :
+            type === 'bn_spot' ? 'BTCUSDT' :
+            type === 'hl_spot' ? 'HYPE/USDC' : 'BTC';
+        const sym = conf.sym || defaultSym;
         const mode = conf.mode || 'value';
         const thr = conf.thr || 50000;
 
@@ -112,9 +174,11 @@
                 <button class="remove-btn" onclick="kill(${mId})">移除</button>
             </div>
             <div class="inputs">
-                <div><label>交易所</label><select id="t-${mId}" onchange="save()">
-                    <option value="binance" ${type==='binance'?'selected':''}>Binance</option>
-                    <option value="hl" ${type==='hl'?'selected':''}>Hyperliquid</option>
+                <div><label>数据源</label><select id="t-${mId}" onchange="save()">
+                    <option value="binance" ${type==='binance'?'selected':''}>Binance 合约</option>
+                    <option value="hl" ${type==='hl'?'selected':''}>Hyperliquid 合约</option>
+                    <option value="hl_spot" ${type==='hl_spot'?'selected':''}>Hyperliquid 现货 (USDC)</option>
+                    <option value="bn_spot" ${type==='bn_spot'?'selected':''}>Binance 现货 (USDT)</option>
                 </select></div>
                 <div><label>交易对</label><input type="text" id="s-${mId}" value="${sym}" onchange="save()"></div>
                 <div><label>模式</label><select id="m-${mId}" onchange="save()">
@@ -128,7 +192,7 @@
             <div class="log-box" id="l-${mId}"></div>
         `;
         grid.appendChild(div);
-        monitors[mId] = { ws: null, active: false, timer: null, lastMsg: 0 };
+        monitors[mId] = { ws: null, active: false, timer: null, lastMsg: 0, hlCoin: null };
     }
 
     function addNewMonitor(conf = null) {
@@ -166,20 +230,41 @@
         }
 
         initAudio();
-        const sym = document.getElementById(`s-${mId}`).value.trim();
+        const rawSym = document.getElementById(`s-${mId}`).value.trim();
         const thr = parseFloat(document.getElementById(`v-${mId}`).value);
         const type = document.getElementById(`t-${mId}`).value;
         const mode = document.getElementById(`m-${mId}`).value;
-        
+
         await getAudio(mId, 'buy');
         await getAudio(mId, 'sell');
 
         if (m.ws) { m.ws.onclose = null; m.ws.close(); }
         clearTimeout(m.timer);
 
-        const url = type === 'binance' ? 
-            `wss://fstream.binance.com/market/ws/${sym.toLowerCase()}@aggTrade` : 
-            `wss://api.hyperliquid.xyz/ws`;
+        let url = '';
+        let subCoin = rawSym;
+        let displaySym = rawSym;
+
+        try {
+            if (type === 'binance') {
+                url = `wss://fstream.binance.com/market/ws/${rawSym.toLowerCase()}@aggTrade`;
+            } else if (type === 'bn_spot') {
+                const bnSpotSym = normalizeBinanceUsdtSymbol(rawSym);
+                displaySym = bnSpotSym;
+                url = `wss://stream.binance.com:9443/ws/${bnSpotSym.toLowerCase()}@aggTrade`;
+            } else if (type === 'hl') {
+                url = `wss://api.hyperliquid.xyz/ws`;
+            } else if (type === 'hl_spot') {
+                const resolved = await resolveHlSpotCoin(rawSym);
+                subCoin = resolved.coin;
+                displaySym = resolved.label;
+                url = `wss://api.hyperliquid.xyz/ws`;
+            }
+            m.hlCoin = subCoin;
+        } catch (resolveErr) {
+            log(mId, `<span class="warn-msg">ERR | ${resolveErr.message}</span>`);
+            return;
+        }
 
         try {
             m.ws = new WebSocket(url);
@@ -188,19 +273,27 @@
             btn.classList.add('stop');
 
             m.ws.onopen = () => {
-                log(mId, `<span style="color:#4CAF50">ON | 正在监控: ${sym}</span>`);
-                if (type === 'hl') m.ws.send(JSON.stringify({"method":"subscribe","subscription":{"type":"trades","coin":sym}}));
+                log(mId, `<span style="color:#4CAF50">ON | 正在监控: ${displaySym}</span>`);
+                if (type === 'hl' || type === 'hl_spot') {
+                    m.ws.send(JSON.stringify({
+                        "method": "subscribe",
+                        "subscription": { "type": "trades", "coin": subCoin }
+                    }));
+                }
             };
 
             m.ws.onmessage = (e) => {
                 m.lastMsg = Date.now();
                 const d = JSON.parse(e.data);
                 let price, qty, buy, hit = false;
-                if (type === 'binance' && d.p) {
+                if ((type === 'binance' || type === 'bn_spot') && d.p) {
                     price = parseFloat(d.p); qty = parseFloat(d.q); buy = !d.m; hit = true;
                 } else if (d.channel === "trades" && d.data) {
                     d.data.forEach(t => {
-                        if (t.coin === sym || t.coin === `xyz:${sym}`) {
+                        const isMatch = type === 'hl_spot'
+                            ? (t.coin === subCoin || t.coin === rawSym)
+                            : (t.coin === rawSym || t.coin === `xyz:${rawSym}`);
+                        if (isMatch) {
                             price = parseFloat(t.px); qty = parseFloat(t.sz); buy = t.side === 'B'; hit = true;
                         }
                     });
@@ -208,11 +301,10 @@
                 if (hit) {
                     const priceStr = price > 1 ? price.toLocaleString() : price.toFixed(4);
                     document.getElementById(`p-${mId}`).innerText = priceStr;
-                    
+
                     const currentVal = mode === 'value' ? (price * qty) : qty;
                     if (currentVal >= thr) {
                         const displayVal = mode === 'value' ? `$${Math.floor(currentVal).toLocaleString()}` : `${qty.toFixed(2)} Qty`;
-                        // --- 核心修改：日志显示格式 ---
                         const logContent = `<span class="${buy?'buy-msg':'sell-msg'}">${buy?'BUY':'SELL'} ${displayVal}</span> <span class="price-tag">@${priceStr}</span>`;
                         log(mId, logContent);
                         play(mId, buy ? 'buy' : 'sell');
@@ -220,14 +312,14 @@
                 }
             };
             m.ws.onclose = () => { if (m.active) m.timer = setTimeout(() => run(mId, true), 2000); };
-            m.ws.onerror = () => { if(m.ws) m.ws.close(); };
+            m.ws.onerror = () => { if (m.ws) m.ws.close(); };
         } catch (err) { if (m.active) m.timer = setTimeout(() => run(mId, true), 2000); }
     }
 
     function log(mId, msg) {
         const box = document.getElementById(`l-${mId}`);
-        if(!box) return;
-        const t = new Date().toLocaleTimeString([], {hour12:false});
+        if (!box) return;
+        const t = new Date().toLocaleTimeString([], { hour12: false });
         box.innerHTML = `<div>[${t}] ${msg}</div>` + box.innerHTML;
         if (box.childNodes.length > 50) box.removeChild(box.lastChild);
     }
@@ -235,9 +327,9 @@
     function save() {
         const data = [];
         Object.keys(monitors).forEach(id => {
-            const s = document.getElementById(`s-${id}`), v = document.getElementById(`v-${id}`), 
+            const s = document.getElementById(`s-${id}`), v = document.getElementById(`v-${id}`),
                   t = document.getElementById(`t-${id}`), m = document.getElementById(`m-${id}`);
-            if(s && v && t && m) data.push({ type: t.value, sym: s.value, thr: v.value, mode: m.value });
+            if (s && v && t && m) data.push({ type: t.value, sym: s.value, thr: v.value, mode: m.value });
         });
         localStorage.setItem('monitor_data_v9', JSON.stringify(data));
     }
@@ -250,7 +342,7 @@
             volume = vol / 100;
             const saved = JSON.parse(localStorage.getItem('monitor_data_v9'));
             if (Array.isArray(saved) && saved.length > 0) {
-                saved.forEach(c => { if(c) addNewMonitor(c); });
+                saved.forEach(c => { if (c) addNewMonitor(c); });
             } else { addNewMonitor(); }
         } catch (e) { addNewMonitor(); }
     };
